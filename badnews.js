@@ -287,59 +287,25 @@ function dmDescription(doc) {
   return '';
 }
 
-function playlistOrigin(url) {
-  const match = String(url || '').match(/^(https:\/\/[^/]+)/i);
-  return match ? match[1] : '';
-}
-
-function parseMasterPlaylist(text, masterUrl) {
-  const origin = playlistOrigin(masterUrl);
-  const lines = String(text || '').split('\n').map((line) => line.trim());
-  const variants = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (!line || !/^#EXT-X-STREAM-INF/i.test(line)) continue;
-    const uri = lines[i + 1];
-    if (!uri || uri.startsWith('#')) continue;
-    const resolution = line.match(/RESOLUTION=(\d+)x(\d+)/i);
-    const url = uri.startsWith('/') ? origin + uri : /^https:\/\//i.test(uri) ? uri : '';
-    if (!url) continue;
-    variants.push({ url, height: resolution ? Number(resolution[2]) : 0 });
-  }
-  return variants;
-}
-
-async function collectHlsVariants(source, media) {
-  let text = '';
-  try {
-    const res = await source.http.request({ url: media, timeout: 20000 });
-    text = typeof res.body === 'string' ? res.body : '';
-  } catch (error) {
-    return [];
-  }
-  if (!/#EXT-X-STREAM-INF/i.test(text)) return [];
-  const seen = new Set();
-  const unique = [];
-  for (const variant of parseMasterPlaylist(text, media)) {
-    if (!variant.height || seen.has(variant.url)) continue;
-    seen.add(variant.url);
-    unique.push(variant);
-  }
-  unique.sort((a, b) => b.height - a.height);
-  return unique.slice(0, 4).map((variant, index) => ({
-    url: variant.url,
-    quality: variant.height,
-    label: `${variant.height}P`,
-    format: 'hls',
-    preferred: index === 0,
-    headers: { Referer: `${SITE}/` },
-  }));
+function hlsEntry(media) {
+  // 站点给的是主清单（含 #EXT-X-MEDIA 音轨分组），必须原样交给应用展开，
+  // 自己拆到 pl/avc1/... 的子清单会丢掉音轨且可能让播放器取流失败。
+  return [
+    {
+      url: media,
+      quality: 1080,
+      label: '原画',
+      format: 'hls',
+      preferred: true,
+      headers: { Referer: `${SITE}/` },
+    },
+  ];
 }
 
 Park.register({
   key: 'badnews',
   name: 'Bad.news',
-  version: '0.1.3',
+  version: '0.1.4',
   minAppVersion: '0.13.6',
   type: 'video',
   category: 'adult',
@@ -469,19 +435,16 @@ Park.register({
     }
     const type = String(video.getAttribute('data-type') || '');
     const isHls = /m3u8/i.test(type) || /\.m3u8(\?|$)/i.test(media);
-    if (isHls) {
-      const variants = await collectHlsVariants(this, media);
-      if (variants.length) return variants;
-    }
-    const result = {
-      url: media,
-      quality: 1080,
-      label: '原画',
-      preferred: true,
-      headers: { Referer: `${SITE}/` },
-    };
-    if (isHls) result.format = 'hls';
-    return [result];
+    if (isHls) return hlsEntry(media);
+    return [
+      {
+        url: media,
+        quality: 1080,
+        label: '原画',
+        preferred: true,
+        headers: { Referer: `${SITE}/` },
+      },
+    ];
   },
 
   i18n: {

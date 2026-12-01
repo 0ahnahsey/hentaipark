@@ -5,13 +5,13 @@
     {
       "key": "badnews",
       "name": "Bad.news",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "minAppVersion": "0.13.6",
       "apiVersion": 2,
       "type": "video",
       "category": "adult",
       "file": "badnews.js",
-      "sha256": "f898f93635c5c29715d7ccc89c92d253717f2e17ca0eee1639957cce59cce2bb",
+      "sha256": "68d3f54071defe0781dbc68f5f9d6ba5ed5eda2df4ad0bca7a609849c70a237e",
       "description": "Bad.news 中文成人视频聚合站，热门/最新/高分/精选/短视频/长视频/H 动漫七路 feed 与站内搜索，直连 m3u8 与 mp4 播放",
       "i18n": {
         "name": {
