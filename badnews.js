@@ -288,10 +288,45 @@ function dmDescription(doc) {
 }
 
 
+async function hlsVariantEntries(source, masterUrl, headers) {
+  let text = '';
+  try {
+    const res = await source.http.request({ url: masterUrl, timeout: 20000 });
+    text = typeof res.body === 'string' ? res.body : '';
+  } catch (error) {
+    return [];
+  }
+  if (!/#EXT-X-STREAM-INF/i.test(text)) return [];
+  const origin = (String(masterUrl).match(/^(https:\/\/[^/]+)/i) || [])[1] || '';
+  const lines = text.split('\n').map((line) => line.trim());
+  const entries = [];
+  const seen = new Set();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!/^#EXT-X-STREAM-INF/i.test(line)) continue;
+    const uri = lines[i + 1];
+    if (!uri || uri.startsWith('#')) continue;
+    const url = uri.startsWith('/') ? origin + uri : /^https:\/\//i.test(uri) ? uri : '';
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const height = Number((line.match(/RESOLUTION=\d+x(\d+)/i) || [])[1] || 0);
+    entries.push({
+      url,
+      quality: height || 720,
+      label: height ? `${height}P` : '视轨',
+      format: 'hls',
+      preferred: false,
+      headers,
+    });
+  }
+  entries.sort((a, b) => b.quality - a.quality);
+  return entries.slice(0, 4);
+}
+
 Park.register({
   key: 'badnews',
   name: 'Bad.news',
-  version: '0.1.6',
+  version: '0.1.7',
   minAppVersion: '0.13.6',
   type: 'video',
   category: 'adult',
@@ -302,9 +337,9 @@ Park.register({
   linkPatterns: ['https?://(?:www\\.)?bad\\.news/t/(\\d+)'],
   idPattern: '^(?:dm)?\\d+$',
   network: { mode: 'auto', vpnHint: true },
-  // HLS 走 browser：原生流式会话被 twimg 挡住（mp4 与 H 动漫正常），
-  // browser 用应用内 WebView 引擎取流，能过同样的代理链路。
-  media: { mode: 'browser', scope: 'session', origin: 'https://bad.news' },
+  // MP4（H 动漫、ext_tw_video 老帖）必须 native；HLS 在实测网络上 native 也取不到流，
+  // 由 videos() 同时给出主清单与各档子清单，播放器切档位时有机会命中可用的一条。
+  media: { mode: 'native', scope: 'session', origin: 'https://bad.news' },
   browseLayout: 'grid',
   searchHint: '搜索视频标题、标签或作者',
   defaultFeed: 'hot',
@@ -424,17 +459,19 @@ Park.register({
     const type = String(video.getAttribute('data-type') || '');
     const isHls = /m3u8/i.test(type) || /\.m3u8(\?|$)/i.test(media);
     if (isHls) {
-      // 主清单原样交给应用展开（自带 #EXT-X-MEDIA 音轨分组），不自己拆子清单。
-      return [
-        {
-          url: media,
-          quality: 1080,
-          label: '原画',
-          format: 'hls',
-          preferred: true,
-          headers: { Referer: `${SITE}/` },
-        },
+      // 第一条给主清单（应用自己展开档位并挂音轨）；后面几条给各档视轨子清单，
+      // 主清单在部分播放器内核上取流失败时用户可以切到具体档位再试。
+      const headers = { Referer: `${SITE}/` };
+      const entries = [
+        { url: media, quality: 1080, label: '原画', format: 'hls', preferred: true, headers },
       ];
+      try {
+        const extra = await hlsVariantEntries(this, media, headers);
+        entries.push(...extra);
+      } catch (error) {
+        // 主清单拿不到就只给主清单这条，交给应用处理
+      }
+      return entries;
     }
     return [
       {
