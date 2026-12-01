@@ -5,14 +5,14 @@
     {
       "key": "badnews",
       "name": "Bad.news",
-      "version": "0.1.7",
+      "version": "0.1.9",
       "minAppVersion": "0.13.6",
       "apiVersion": 2,
       "type": "video",
       "category": "adult",
       "file": "badnews.js",
-      "sha256": "40e945bd30b2fe0b1dca3c7d7db05853618bbc49338628585c9c76d89ad55407",
-      "description": "Bad.news 中文成人视频聚合站，热门/最新/高分/精选/短视频/长视频/H 动漫七路 feed 与站内搜索，直连 m3u8 与 mp4 播放",
+      "sha256": "137ed558b8ba077337d58829f8ed3a5f3e7d941903557a02f0ff6f82fd8b3554",
+      "description": "Bad.news 中文成人视频聚合站，热门/最新/高分/精选/短视频/长视频/H 动漫七路 feed 与站内搜索，优先原生播放，媒体 CDN 连不上时自动回退原站网页播放",
       "i18n": {
         "name": {
           "zh-Hant": "Bad.news",

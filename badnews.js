@@ -19,6 +19,70 @@ const FEEDS = {
   dm: { path: '/dm', dm: true },
 };
 
+// 原生 HLS 由应用自己的 Dart 网络栈取清单与分段。若这层网络连不上媒体 CDN，
+// 与其让播放器报「网络连接失败」，不如抛 UNSUPPORTED 交给 webVideo 网页播放。
+async function probeOk(source, url, timeout) {
+  try {
+    const res = await source.http.request({ url, timeout: timeout || 6000 });
+    return res.status >= 200 && res.status < 300;
+  } catch (error) {
+    return false;
+  }
+}
+
+async function headOk(source, url, timeout) {
+  try {
+    const res = await source.http.request({ url, method: 'HEAD', timeout: timeout || 6000 });
+    return Number(res.status) > 0;
+  } catch (error) {
+    return false;
+  }
+}
+
+function resolveUri(uri, base) {
+  const value = String(uri || '').trim();
+  if (!value) return '';
+  if (value.startsWith('/')) {
+    const origin = (String(base).match(/^(https:\/\/[^/]+)/i) || [])[1] || '';
+    return origin + value;
+  }
+  if (/^https:\/\//i.test(value)) return value;
+  return '';
+}
+
+function firstLineUri(text, skipTag) {
+  const lines = String(text || '').split('\n').map((line) => line.trim());
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || line.startsWith('#')) continue;
+    if (skipTag && /^#EXT-X-STREAM-INF/i.test(lines[i - 1] || '')) continue;
+    return line;
+  }
+  return '';
+}
+
+async function readPlaylist(source, url, timeout) {
+  try {
+    const res = await source.http.request({ url, timeout });
+    return typeof res.body === 'string' ? res.body : '';
+  } catch (error) {
+    return '';
+  }
+}
+
+async function hlsReachable(source, masterUrl) {
+  const timeout = 6000;
+  if (!(await probeOk(source, masterUrl, timeout))) return false;
+  const master = await readPlaylist(source, masterUrl, timeout);
+  const variantUrl = resolveUri(firstLineUri(master, true), masterUrl);
+  if (!variantUrl) return true;
+  if (!(await probeOk(source, variantUrl, timeout))) return false;
+  const variant = await readPlaylist(source, variantUrl, timeout);
+  const segmentUrl = resolveUri(firstLineUri(variant, false), variantUrl);
+  if (!segmentUrl) return true;
+  return probeOk(source, segmentUrl, timeout);
+}
+
 function withPage(path, page) {
   const n = Number(page) || 1;
   return n > 1 ? `${path}/page-${n}` : path;
@@ -326,7 +390,7 @@ async function hlsVariantEntries(source, masterUrl, headers) {
 Park.register({
   key: 'badnews',
   name: 'Bad.news',
-  version: '0.1.7',
+  version: '0.1.9',
   minAppVersion: '0.13.6',
   type: 'video',
   category: 'adult',
@@ -459,9 +523,17 @@ Park.register({
     const type = String(video.getAttribute('data-type') || '');
     const isHls = /m3u8/i.test(type) || /\.m3u8(\?|$)/i.test(media);
     if (isHls) {
+      // 原生 HLS 由应用自己的 Dart 网络栈取清单与分段（不走 WebView）。这层网络连不上
+      // 媒体 CDN 时播放器只会报「网络连接失败」，所以返回前先自探一条链路：
+      // 主清单 → 首档子清单 → 首个分段；任一环不通就抛 UNSUPPORTED，交给 webVideo 网页播放。
+      const headers = { Referer: `${SITE}/` };
+      const reachable = await hlsReachable(this, media);
+      if (!reachable) {
+        this.log({ code: 'NETWORK', host: 'video.twimg.com', reason: 'MEDIA_HOST_UNREACHABLE' });
+        throw Park.error('UNSUPPORTED', '当前网络连不上视频 CDN，改用原站网页播放');
+      }
       // 第一条给主清单（应用自己展开档位并挂音轨）；后面几条给各档视轨子清单，
       // 主清单在部分播放器内核上取流失败时用户可以切到具体档位再试。
-      const headers = { Referer: `${SITE}/` };
       const entries = [
         { url: media, quality: 1080, label: '原画', format: 'hls', preferred: true, headers },
       ];
@@ -472,6 +544,13 @@ Park.register({
         // 主清单拿不到就只给主清单这条，交给应用处理
       }
       return entries;
+    }
+    // 直链（MP4）也走同一套原生网络栈：twitter 的老帖 MP4 同样挂在 video.twimg.com，
+    // 连不上就交给网页播放，免得用户只看到「网络连接失败」。
+    const host = (media.match(/^https:\/\/([^/]+)/i) || [])[1] || '';
+    if (host === 'video.twimg.com' && !(await headOk(this, media, 6000))) {
+      this.log({ code: 'NETWORK', host, reason: 'MEDIA_HOST_UNREACHABLE' });
+      throw Park.error('UNSUPPORTED', '当前网络连不上视频 CDN，改用原站网页播放');
     }
     return [
       {
