@@ -291,7 +291,7 @@ function dmDescription(doc) {
 Park.register({
   key: 'badnews',
   name: 'Bad.news',
-  version: '0.1.5',
+  version: '0.1.6',
   minAppVersion: '0.13.6',
   type: 'video',
   category: 'adult',
@@ -302,7 +302,9 @@ Park.register({
   linkPatterns: ['https?://(?:www\\.)?bad\\.news/t/(\\d+)'],
   idPattern: '^(?:dm)?\\d+$',
   network: { mode: 'auto', vpnHint: true },
-  media: { mode: 'native', scope: 'session', origin: 'https://bad.news' },
+  // HLS 走 browser：原生流式会话被 twimg 挡住（mp4 与 H 动漫正常），
+  // browser 用应用内 WebView 引擎取流，能过同样的代理链路。
+  media: { mode: 'browser', scope: 'session', origin: 'https://bad.news' },
   browseLayout: 'grid',
   searchHint: '搜索视频标题、标签或作者',
   defaultFeed: 'hot',
@@ -422,10 +424,17 @@ Park.register({
     const type = String(video.getAttribute('data-type') || '');
     const isHls = /m3u8/i.test(type) || /\.m3u8(\?|$)/i.test(media);
     if (isHls) {
-      // twimg 的 HLS 在原生流式会话里取不到（同一网络下 mp4 与 H 动漫正常），
-      // 抛 UNSUPPORTED 让应用回退到 webVideo，用原站播放器在应用内网页播放。
-      this.log({ code: 'UNSUPPORTED', host: 'video.twimg.com', reason: 'HLS_NATIVE_FAILED' });
-      throw Park.error('UNSUPPORTED', '该视频使用 HLS 流，改用原站网页播放');
+      // 主清单原样交给应用展开（自带 #EXT-X-MEDIA 音轨分组），不自己拆子清单。
+      return [
+        {
+          url: media,
+          quality: 1080,
+          label: '原画',
+          format: 'hls',
+          preferred: true,
+          headers: { Referer: `${SITE}/` },
+        },
+      ];
     }
     return [
       {
