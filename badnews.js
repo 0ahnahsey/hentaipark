@@ -1,0 +1,497 @@
+/**
+ * Bad.news 站点插件
+ *
+ * 站点：https://bad.news
+ * 结构：Reddit 旧版模板的聚合站。帖子列表为 div.link.show[data-tid]，
+ *       播放地址来自列表/详情里的 <video class="my-videos" data-id data-source data-type>。
+ *       另一个栏目 /dm 使用文章网格，播放页为 /dm/play/id-<n>。
+ */
+
+const SITE = 'https://bad.news';
+
+const FEEDS = {
+  hot: { path: '/sort-hot', dm: false },
+  latest: { path: '/sort-new', dm: false },
+  score: { path: '/sort-score', dm: false },
+  better: { path: '/sort-better', dm: false },
+  short: { path: '/tag/porn', dm: false },
+  long: { path: '/tag/long-porn', dm: false },
+  dm: { path: '/dm', dm: true },
+};
+
+function withPage(path, page) {
+  const n = Number(page) || 1;
+  return n > 1 ? `${path}/page-${n}` : path;
+}
+
+function absolute(value) {
+  if (!value) return '';
+  const text = String(value).trim();
+  if (!text) return '';
+  if (text.startsWith('//')) return `https:${text}`;
+  if (text.startsWith('/')) return SITE + text;
+  if (/^https:\/\//i.test(text)) return text;
+  return '';
+}
+
+function isoDate(text) {
+  const value = String(text || '').trim();
+  if (!value) return '';
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/);
+  if (match) return `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}`;
+  return '';
+}
+
+function readMeta(doc, name) {
+  const node = doc.querySelector(`meta[property="${name}"], meta[name="${name}"]`);
+  return node ? node.getAttribute('content') || '' : '';
+}
+
+function isDmId(id) {
+  return /^dm\d+$/.test(String(id || ''));
+}
+
+function dmNumber(id) {
+  return String(id || '').replace(/^dm/, '');
+}
+
+async function fetchDocument(source, url) {
+  const res = await source.http.request({ url, timeout: 20000 });
+  const body = typeof res.body === 'string' ? res.body : '';
+  if (res.status === 404) {
+    throw Park.error('NOT_FOUND', '内容不存在');
+  }
+  const challenged = /<title>\s*(Just a moment|Attention Required|请稍候)|_cf_chl_opt|cf-browser-verification/i.test(body);
+  if (challenged || !res.ok) {
+    if (challenged) {
+      throw Park.error('CLOUDFLARE', '站点要求人机验证');
+    }
+    throw Park.error('HTTP', '站点返回 HTTP {status}', {
+      params: { status: res.status },
+      status: res.status,
+    });
+  }
+  return Park.html.parse(body);
+}
+
+function hasNextPage(doc, path, page) {
+  const wanted = withPage(path, (Number(page) || 1) + 1);
+  const links = [...doc.querySelectorAll('.pagination a[href]')];
+  return links.some((a) => {
+    const href = a.getAttribute('href') || '';
+    return href === wanted || href.endsWith(wanted);
+  });
+}
+
+function postTags(node) {
+  const tags = [];
+  for (const item of [...node.querySelectorAll('h3 h4.label, h3 a[href^="/tag/"]')]) {
+    const text = Park.html.text(item);
+    if (text && !tags.includes(text)) tags.push(text);
+  }
+  return tags;
+}
+
+function parsePostItems(doc) {
+  const items = [];
+  for (const node of [...doc.querySelectorAll('div.link.show')]) {
+    const video = node.querySelector('video.my-videos');
+    const thumb = node.querySelector('a.thumbnail[href*="/t/"]');
+    const dateline = node.querySelector('a.dateline[href*="/t/"]');
+    const id = String(
+      node.getAttribute('data-tid') ||
+        (thumb ? (thumb.getAttribute('href') || '').split('/').pop() : '') ||
+        (dateline ? (dateline.getAttribute('href') || '').split('/').pop() : '') ||
+        '',
+    ).trim();
+    if (!/^\d+$/.test(id)) continue;
+    const time = node.querySelector('time[datetime]');
+    const score = node.querySelector('div.score.likes');
+    const author = node.querySelector('a.author');
+    const tags = postTags(node);
+    const title = Park.html.text(node.querySelector('a.title'));
+    const echoNode = node.querySelector('a.thumbnail img[data-echo]');
+    const echo = echoNode ? echoNode.getAttribute('data-echo') || '' : '';
+    const poster = video ? video.getAttribute('poster') || video.getAttribute('data-poster') || '' : '';
+    items.push({
+      item: {
+        id,
+        title: title || '未命名视频',
+        cover: absolute(poster) || (/^https:\/\//i.test(echo) ? echo : ''),
+        coverAspect: 16 / 9,
+        authors: author ? [Park.html.text(author)].filter(Boolean) : [],
+        uploaded: isoDate(time ? time.getAttribute('datetime') : Park.html.text(time)),
+        likes: score ? Park.utils.parseCount(Park.html.text(score)) : undefined,
+        badge: tags[0] || '',
+        mediaKind: 'video',
+      },
+      hasVideo: !!video,
+    });
+  }
+  return items;
+}
+
+function parseDmItems(doc) {
+  const items = [];
+  for (const node of [...doc.querySelectorAll('article .post, div.post.post-medium')]) {
+    const link = node.querySelector('a.post-thumb[href*="/dm/play/id-"], a.title[href*="/dm/play/id-"]');
+    if (!link) continue;
+    const href = link.getAttribute('href') || '';
+    const match = href.match(/\/dm\/play\/id-(\d+)/);
+    if (!match) continue;
+    const titleNode = node.querySelector('a.title');
+    const img = node.querySelector('img[data-echo], img[data-src], img');
+    let cover = '';
+    if (img) {
+      cover = absolute(img.getAttribute('data-echo') || img.getAttribute('data-src') || img.getAttribute('src'));
+      if (/lightbox-blank|no\.jpg|default_avatar/i.test(cover)) cover = '';
+    }
+    const title = (titleNode && (titleNode.getAttribute('title') || Park.html.text(titleNode))) || '';
+    items.push({
+      item: {
+        id: `dm${match[1]}`,
+        title: (title || '').trim() || '未命名视频',
+        cover,
+        coverAspect: 16 / 9,
+        authors: [],
+        mediaKind: 'video',
+        badge: 'H 动漫',
+      },
+      hasVideo: true,
+    });
+  }
+  return items;
+}
+
+function pickItems(entries) {
+  const withVideo = entries.filter((entry) => entry.hasVideo).map((entry) => entry.item);
+  if (withVideo.length) return withVideo;
+  return entries.map((entry) => entry.item);
+}
+
+function dmDescription(doc) {
+  const paras = [...doc.querySelectorAll('.detail p, .stui-player__detail p')];
+  for (const node of paras) {
+    const text = Park.html.text(node);
+    if (/^简介\s*[:：]/.test(text)) return text.replace(/^简介\s*[:：]\s*/, '').trim();
+  }
+  return '';
+}
+
+function playlistOrigin(url) {
+  const match = String(url || '').match(/^(https:\/\/[^/]+)/i);
+  return match ? match[1] : '';
+}
+
+function parseMasterPlaylist(text, masterUrl) {
+  const origin = playlistOrigin(masterUrl);
+  const lines = String(text || '').split('\n').map((line) => line.trim());
+  const variants = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || !/^#EXT-X-STREAM-INF/i.test(line)) continue;
+    const uri = lines[i + 1];
+    if (!uri || uri.startsWith('#')) continue;
+    const resolution = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+    const url = uri.startsWith('/') ? origin + uri : /^https:\/\//i.test(uri) ? uri : '';
+    if (!url) continue;
+    variants.push({ url, height: resolution ? Number(resolution[2]) : 0 });
+  }
+  return variants;
+}
+
+async function collectHlsVariants(source, media) {
+  let text = '';
+  try {
+    const res = await source.http.request({ url: media, timeout: 20000 });
+    text = typeof res.body === 'string' ? res.body : '';
+  } catch (error) {
+    return [];
+  }
+  if (!/#EXT-X-STREAM-INF/i.test(text)) return [];
+  const seen = new Set();
+  const unique = [];
+  for (const variant of parseMasterPlaylist(text, media)) {
+    if (!variant.height || seen.has(variant.url)) continue;
+    seen.add(variant.url);
+    unique.push(variant);
+  }
+  unique.sort((a, b) => b.height - a.height);
+  return unique.slice(0, 4).map((variant, index) => ({
+    url: variant.url,
+    quality: variant.height,
+    label: `${variant.height}P`,
+    format: 'hls',
+    preferred: index === 0,
+    headers: { Referer: `${SITE}/` },
+  }));
+}
+
+Park.register({
+  key: 'badnews',
+  name: 'Bad.news',
+  version: '0.1.1',
+  minAppVersion: '0.13.6',
+  type: 'video',
+  category: 'adult',
+  color: '#ff5a36',
+  description: '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放',
+  homepage: 'https://bad.news',
+  domains: ['bad.news'],
+  linkPatterns: ['https?://(?:www\\.)?bad\\.news/t/(\\d+)'],
+  network: { mode: 'auto', vpnHint: true },
+  media: { mode: 'native', origin: 'https://bad.news' },
+  browseLayout: 'grid',
+  searchHint: '搜索视频标题、标签或作者',
+  defaultFeed: 'hot',
+  feeds: [
+    { key: 'hot', label: '热门' },
+    { key: 'latest', label: '最新' },
+    { key: 'score', label: '高分' },
+    { key: 'better', label: '精选' },
+    { key: 'short', label: '短视频' },
+    { key: 'long', label: '长视频' },
+    { key: 'dm', label: 'H 动漫' },
+  ],
+
+  async feed(key, { page = 1 } = {}) {
+    const def = FEEDS[key] || FEEDS.hot;
+    const doc = await fetchDocument(this, SITE + withPage(def.path, page));
+    const entries = def.dm ? parseDmItems(doc) : parsePostItems(doc);
+    const items = pickItems(entries);
+    if (!items.length) {
+      this.log({ code: 'EMPTY_RESULT', host: 'bad.news', reason: 'UPSTREAM_EMPTY' });
+    }
+    return { items, page: Number(page) || 1, hasNext: hasNextPage(doc, def.path, page) };
+  },
+
+  async search({ keyword, page = 1 } = {}) {
+    const query = String(keyword || '').trim();
+    if (!query) return { items: [], page: 1, hasNext: false };
+    const path = `/search/q-${encodeURIComponent(query)}/via-log`;
+    const doc = await fetchDocument(this, SITE + withPage(path, page));
+    return {
+      items: pickItems(parsePostItems(doc)),
+      page: Number(page) || 1,
+      hasNext: hasNextPage(doc, path, page),
+    };
+  },
+
+  async detail(id, preview) {
+    const key = String(id || '').trim();
+    if (isDmId(key)) {
+      const doc = await fetchDocument(this, `${SITE}/dm/play/id-${dmNumber(key)}`);
+      const title = Park.html.text(doc.querySelector('h1.title')) || (preview && preview.id === key ? preview.title : '');
+      const desc = dmDescription(doc);
+      const tags = [...doc.querySelectorAll('a[href^="/dm/tag/"]')]
+        .map((a) => Park.html.text(a).replace(/\s*[(（]\d+[)）]$/, ''))
+        .filter(Boolean);
+      const unique = [...new Set(tags)];
+      return {
+        id: key,
+        title: title || '未命名视频',
+        url: `${SITE}/dm/play/id-${dmNumber(key)}`,
+        cover: absolute(readMeta(doc, 'og:image')),
+        description: desc || '',
+        authors: [],
+        tags: unique.length
+          ? [{ namespace: 'tag', label: '标签', tags: unique.map((name) => ({ name, keyword: name })) }]
+          : [],
+        mediaKind: 'video',
+        chapters: null,
+        singleChapterId: '_',
+      };
+    }
+
+    if (!/^\d+$/.test(key)) {
+      throw Park.error('NOT_FOUND', '内容不存在');
+    }
+    const doc = await fetchDocument(this, `${SITE}/t/${key}`);
+    const video = doc.querySelector(`video[data-id="${key}"]`) || doc.querySelector('video.my-videos');
+    const titleAttr = readMeta(doc, 'og:title');
+    const title = (titleAttr || Park.html.text(doc.querySelector('h1, a.title'))).trim();
+    const descAttr = (readMeta(doc, 'og:description') || '').trim();
+    const author = doc.querySelector('a.author');
+    const time = doc.querySelector('time[datetime]');
+    const score = doc.querySelector('div.score.likes');
+    const tags = postTags(doc);
+    const unique = [...new Set(tags)];
+    return {
+      id: key,
+      title: title || '未命名视频',
+      url: `${SITE}/t/${key}`,
+      cover: absolute(readMeta(doc, 'og:image') || (video ? video.getAttribute('data-poster') : '')),
+      description: descAttr && descAttr !== title ? descAttr : '',
+      authors: author ? [Park.html.text(author)].filter(Boolean) : [],
+      uploaded: isoDate(time ? time.getAttribute('datetime') : Park.html.text(time)),
+      likes: score ? Park.utils.parseCount(Park.html.text(score)) : undefined,
+      tags: unique.length
+        ? [{ namespace: 'tag', label: '标签', tags: unique.map((name) => ({ name, keyword: name })) }]
+        : [],
+      mediaKind: 'video',
+      chapters: null,
+      singleChapterId: '_',
+    };
+  },
+
+  async videos(id) {
+    const key = String(id || '').trim();
+    const url = isDmId(key) ? `${SITE}/dm/play/id-${dmNumber(key)}` : `${SITE}/t/${key}`;
+    if (!isDmId(key) && !/^\d+$/.test(key)) {
+      throw Park.error('NOT_FOUND', '内容不存在');
+    }
+    const doc = await fetchDocument(this, url);
+    const video = isDmId(key)
+      ? doc.querySelector('video.my-videos')
+      : doc.querySelector(`video[data-id="${key}"]`) || doc.querySelector('video.my-videos');
+    const media = video ? absolute(video.getAttribute('data-source') || video.getAttribute('src')) : '';
+    if (!media) {
+      this.log({ code: 'EMPTY_RESULT', host: 'bad.news', reason: 'NO_VIDEO' });
+      throw Park.error('UNSUPPORTED', '该作品没有可播放的视频');
+    }
+    const type = String(video.getAttribute('data-type') || '');
+    const isHls = /m3u8/i.test(type) || /\.m3u8(\?|$)/i.test(media);
+    if (isHls) {
+      const variants = await collectHlsVariants(this, media);
+      if (variants.length) return variants;
+    }
+    const result = {
+      url: media,
+      quality: 1080,
+      label: '原画',
+      preferred: true,
+      headers: { Referer: `${SITE}/` },
+    };
+    if (isHls) result.format = 'hls';
+    return [result];
+  },
+
+  i18n: {
+    'zh-Hant': {
+      '热门': '熱門',
+      '最新': '最新',
+      '高分': '高分',
+      '精选': '精選',
+      '短视频': '短影音',
+      '长视频': '長影音',
+      'H 动漫': 'H 動漫',
+      '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放':
+        '中文成人影片聚合站，短影音、長影音與 H 動漫線上播放',
+      '搜索视频标题、标签或作者': '搜尋影片標題、標籤或作者',
+      '未命名视频': '未命名影片',
+      '内容不存在': '內容不存在',
+      '站点要求人机验证': '站點要求人機驗證',
+      '站点返回 HTTP {status}': '站點回傳 HTTP {status}',
+      '站点结构解析失败': '站點結構解析失敗',
+      '该作品没有可播放的视频': '該作品沒有可播放的影片',
+    },
+    'ja': {
+      '热门': '人気',
+      '最新': '最新',
+      '高分': '高評価',
+      '精选': '特選',
+      '短视频': 'ショート動画',
+      '长视频': 'ロング動画',
+      'H 动漫': 'H アニメ',
+      '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放':
+        '中国語のアダルト動画まとめサイト。ショート動画・ロング動画・H アニメを再生できます',
+      '搜索视频标题、标签或作者': 'タイトル・タグ・投稿者で検索',
+      '未命名视频': '無題の動画',
+      '内容不存在': 'コンテンツが存在しません',
+      '站点要求人机验证': 'サイトが人間による確認を要求しています',
+      '站点返回 HTTP {status}': 'サイトが HTTP {status} を返しました',
+      '站点结构解析失败': 'サイト構造の解析に失敗しました',
+      '该作品没有可播放的视频': 'この作品には再生できる動画がありません',
+    },
+    'ko': {
+      '热门': '인기',
+      '最新': '최신',
+      '高分': '고득점',
+      '精选': '추천',
+      '短视频': '숏폼',
+      '长视频': '롱폼',
+      'H 动漫': 'H 애니',
+      '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放':
+        '중국어 성인 영상 모음 사이트입니다. 숏폼, 롱폼, H 애니를 재생할 수 있습니다',
+      '搜索视频标题、标签或作者': '영상 제목, 태그, 작성자 검색',
+      '未命名视频': '제목 없는 영상',
+      '内容不存在': '콘텐츠가 존재하지 않습니다',
+      '站点要求人机验证': '사이트가 사람 확인을 요구합니다',
+      '站点返回 HTTP {status}': '사이트가 HTTP {status} 를 반환했습니다',
+      '站点结构解析失败': '사이트 구조를 해석하지 못했습니다',
+      '该作品没有可播放的视频': '이 작품에는 재생할 수 있는 영상이 없습니다',
+    },
+    'en': {
+      '热门': 'Popular',
+      '最新': 'New',
+      '高分': 'Top rated',
+      '精选': 'Featured',
+      '短视频': 'Short clips',
+      '长视频': 'Long videos',
+      'H 动漫': 'Hentai anime',
+      '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放':
+        'Chinese adult video aggregator with short clips, long videos and hentai anime streaming',
+      '搜索视频标题、标签或作者': 'Search titles, tags or uploaders',
+      '未命名视频': 'Untitled video',
+      '内容不存在': 'Content does not exist',
+      '站点要求人机验证': 'The site requires human verification',
+      '站点返回 HTTP {status}': 'The site returned HTTP {status}',
+      '站点结构解析失败': 'Failed to parse the site structure',
+      '该作品没有可播放的视频': 'This work has no playable video',
+    },
+    'es': {
+      '热门': 'Popular',
+      '最新': 'Recientes',
+      '高分': 'Mejor valorados',
+      '精选': 'Destacados',
+      '短视频': 'Clips cortos',
+      '长视频': 'Vídeos largos',
+      'H 动漫': 'Anime hentai',
+      '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放':
+        'Agregador chino de vídeo adulto con clips cortos, vídeos largos y anime hentai',
+      '搜索视频标题、标签或作者': 'Buscar títulos, etiquetas o autores',
+      '未命名视频': 'Vídeo sin título',
+      '内容不存在': 'El contenido no existe',
+      '站点要求人机验证': 'El sitio requiere verificación humana',
+      '站点返回 HTTP {status}': 'El sitio devolvió HTTP {status}',
+      '站点结构解析失败': 'No se pudo analizar la estructura del sitio',
+      '该作品没有可播放的视频': 'Esta obra no tiene vídeo reproducible',
+    },
+    'ru': {
+      '热门': 'Популярное',
+      '最新': 'Новое',
+      '高分': 'Лучшие оценки',
+      '精选': 'Избранное',
+      '短视频': 'Короткие клипы',
+      '长视频': 'Длинные видео',
+      'H 动漫': 'Хентай-аниме',
+      '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放':
+        'Китайский агрегатор взрослого видео: короткие клипы, длинные видео и хентай-аниме',
+      '搜索视频标题、标签或作者': 'Поиск по названию, тегам или автору',
+      '未命名视频': 'Видео без названия',
+      '内容不存在': 'Содержимое не существует',
+      '站点要求人机验证': 'Сайт требует проверки человека',
+      '站点返回 HTTP {status}': 'Сайт вернул HTTP {status}',
+      '站点结构解析失败': 'Не удалось разобрать структуру сайта',
+      '该作品没有可播放的视频': 'Для этой работы нет доступного видео',
+    },
+    'ar': {
+      '热门': 'الأكثر شعبية',
+      '最新': 'الأحدث',
+      '高分': 'الأعلى تقييمًا',
+      '精选': 'مختارة',
+      '短视频': 'مقاطع قصيرة',
+      '长视频': 'فيديوهات طويلة',
+      'H 动漫': 'أنمي هنتاي',
+      '中文成人视频聚合站，短视频、长视频与 H 动漫在线播放':
+        'مجمّع فيديوهات للبالغين بالصينية مع مقاطع قصيرة وفيديوهات طويلة وأنمي هنتاي',
+      '搜索视频标题、标签或作者': 'ابحث في العناوين أو الوسوم أو الناشرين',
+      '未命名视频': 'فيديو بلا عنوان',
+      '内容不存在': 'المحتوى غير موجود',
+      '站点要求人机验证': 'يتطلب الموقع تحققًا بشريًا',
+      '站点返回 HTTP {status}': 'أعاد الموقع HTTP {status}',
+      '站点结构解析失败': 'تعذّر تحليل بنية الموقع',
+      '该作品没有可播放的视频': 'لا يوجد فيديو قابل للتشغيل لهذا العمل',
+    },
+  },
+});
