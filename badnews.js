@@ -55,23 +55,47 @@ function dmNumber(id) {
   return String(id || '').replace(/^dm/, '');
 }
 
+function parseFailure(status, length) {
+  return Park.error('PARSE', '站点结构解析失败（HTTP {status}，{len} 字节）', {
+    params: { status, len: length },
+    status,
+  });
+}
+
+async function readBody(res) {
+  if (typeof res.body === 'string' && res.body) return res.body;
+  if (typeof res.text === 'function') {
+    try {
+      const text = await res.text();
+      if (typeof text === 'string') return text;
+    } catch (error) {
+      return '';
+    }
+  }
+  return '';
+}
+
 async function fetchDocument(source, url) {
   const res = await source.http.request({ url, timeout: 20000 });
-  const body = typeof res.body === 'string' ? res.body : '';
-  if (res.status === 404) {
+  const status = Number(res && res.status) || 0;
+  const body = await readBody(res);
+  if (status === 404) {
     throw Park.error('NOT_FOUND', '内容不存在');
   }
   const challenged = /<title>\s*(Just a moment|Attention Required|请稍候)|_cf_chl_opt|cf-browser-verification/i.test(body);
-  if (challenged || !res.ok) {
-    if (challenged) {
-      throw Park.error('CLOUDFLARE', '站点要求人机验证');
-    }
+  if (challenged) {
+    throw Park.error('CLOUDFLARE', '站点要求人机验证');
+  }
+  if (status < 200 || status >= 300) {
     throw Park.error('HTTP', '站点返回 HTTP {status}', {
-      params: { status: res.status },
-      status: res.status,
+      params: { status },
+      status,
     });
   }
-  return Park.html.parse(body);
+  if (!body.trim()) {
+    throw parseFailure(status, 0);
+  }
+  return { doc: Park.html.parse(body), html: body, status };
 }
 
 function hasNextPage(doc, path, page) {
@@ -163,6 +187,91 @@ function parseDmItems(doc) {
   return items;
 }
 
+function lastMatch(list) {
+  return list.length ? list[list.length - 1] : null;
+}
+
+function parsePostItemsFromHtml(html) {
+  const items = [];
+  const seen = new Set();
+  const tags = [...String(html || '').matchAll(/<video[^>]*class="[^"]*my-videos[^"]*"[^>]*>/gi)];
+  for (const match of tags) {
+    const tag = match[0];
+    const idMatch = /data-id="(\d+)"/i.exec(tag);
+    if (!idMatch) continue;
+    const id = idMatch[1];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const prefix = html.slice(Math.max(0, match.index - 4000), match.index);
+    const titleMatch = lastMatch([...prefix.matchAll(/<a[^>]*class="[^"]*title[^"]*"[^>]*>([\s\S]*?)<\/a>/gi)]);
+    const authorMatch = lastMatch([...prefix.matchAll(/<a[^>]*class="[^"]*author[^"]*"[^>]*>([\s\S]*?)<\/a>/gi)]);
+    const timeMatch = lastMatch([...prefix.matchAll(/<time[^>]*datetime="([^"]+)"/gi)]);
+    const scoreMatch = lastMatch([...prefix.matchAll(/class="[^"]*score[^"]*"[^>]*>([\s\S]*?)<\/div>/gi)]);
+    const poster = (/poster="([^"]+)"/i.exec(tag) || [])[1] || '';
+    const title = titleMatch ? stripTags(titleMatch[1]) : '';
+    const author = authorMatch ? stripTags(authorMatch[1]) : '';
+    const score = scoreMatch ? stripTags(scoreMatch[1]) : '';
+    items.push({
+      item: {
+        id,
+        title: title || '未命名视频',
+        cover: absolute(poster),
+        coverAspect: 16 / 9,
+        authors: author ? [author] : [],
+        uploaded: isoDate(timeMatch ? timeMatch[1] : ''),
+        likes: score ? Park.utils.parseCount(score) : undefined,
+        mediaKind: 'video',
+      },
+      hasVideo: true,
+    });
+  }
+  return items;
+}
+
+function parseDmItemsFromHtml(html) {
+  const items = [];
+  const seen = new Set();
+  const text = String(html || '');
+  const links = [...text.matchAll(/<a[^>]*href="\/dm\/play\/id-(\d+)"[^>]*>/gi)];
+  for (const match of links) {
+    const number = match[1];
+    if (seen.has(number)) continue;
+    seen.add(number);
+    const after = text.slice(match.index, match.index + 1600);
+    const imgMatch = /<img[^>]*(?:data-echo|data-src|src)="(https:\/\/[^"]+)"/i.exec(after);
+    const titleAttr = /title="([^"]+)"/i.exec(match[0]);
+    const titleNode = /<a[^>]*class="[^"]*title[^"]*"[^>]*>([\s\S]*?)<\/a>/i.exec(after);
+    let cover = imgMatch ? absolute(imgMatch[1]) : '';
+    if (/lightbox-blank|no\.jpg|default_avatar/i.test(cover)) cover = '';
+    const title = (titleAttr ? titleAttr[1] : '') || (titleNode ? stripTags(titleNode[1]) : '');
+    items.push({
+      item: {
+        id: `dm${number}`,
+        title: (title || '').trim() || '未命名视频',
+        cover,
+        coverAspect: 16 / 9,
+        authors: [],
+        mediaKind: 'video',
+        badge: 'H 动漫',
+      },
+      hasVideo: true,
+    });
+  }
+  return items;
+}
+
+function stripTags(value) {
+  return String(value || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function pickItems(entries) {
   const withVideo = entries.filter((entry) => entry.hasVideo).map((entry) => entry.item);
   if (withVideo.length) return withVideo;
@@ -230,7 +339,7 @@ async function collectHlsVariants(source, media) {
 Park.register({
   key: 'badnews',
   name: 'Bad.news',
-  version: '0.1.1',
+  version: '0.1.2',
   minAppVersion: '0.13.6',
   type: 'video',
   category: 'adult',
@@ -239,6 +348,7 @@ Park.register({
   homepage: 'https://bad.news',
   domains: ['bad.news'],
   linkPatterns: ['https?://(?:www\\.)?bad\\.news/t/(\\d+)'],
+  idPattern: '^(?:dm)?\\d+$',
   network: { mode: 'auto', vpnHint: true },
   media: { mode: 'native', origin: 'https://bad.news' },
   browseLayout: 'grid',
@@ -256,31 +366,39 @@ Park.register({
 
   async feed(key, { page = 1 } = {}) {
     const def = FEEDS[key] || FEEDS.hot;
-    const doc = await fetchDocument(this, SITE + withPage(def.path, page));
-    const entries = def.dm ? parseDmItems(doc) : parsePostItems(doc);
-    const items = pickItems(entries);
+    const current = Number(page) || 1;
+    const { doc, html, status } = await fetchDocument(this, SITE + withPage(def.path, current));
+    const domItems = def.dm ? parseDmItems(doc) : parsePostItems(doc);
+    let items = pickItems(domItems);
+    if (!items.length) {
+      items = pickItems(def.dm ? parseDmItemsFromHtml(html) : parsePostItemsFromHtml(html));
+    }
     if (!items.length) {
       this.log({ code: 'EMPTY_RESULT', host: 'bad.news', reason: 'UPSTREAM_EMPTY' });
+      if (current === 1) throw parseFailure(status, html.length);
     }
-    return { items, page: Number(page) || 1, hasNext: hasNextPage(doc, def.path, page) };
+    return { items, page: current, hasNext: hasNextPage(doc, def.path, current) };
   },
 
   async search({ keyword, page = 1 } = {}) {
     const query = String(keyword || '').trim();
     if (!query) return { items: [], page: 1, hasNext: false };
+    const current = Number(page) || 1;
     const path = `/search/q-${encodeURIComponent(query)}/via-log`;
-    const doc = await fetchDocument(this, SITE + withPage(path, page));
-    return {
-      items: pickItems(parsePostItems(doc)),
-      page: Number(page) || 1,
-      hasNext: hasNextPage(doc, path, page),
-    };
+    const { doc, html, status } = await fetchDocument(this, SITE + withPage(path, current));
+    let items = pickItems(parsePostItems(doc));
+    if (!items.length) items = pickItems(parsePostItemsFromHtml(html));
+    if (!items.length && current === 1) {
+      this.log({ code: 'EMPTY_RESULT', host: 'bad.news', reason: 'UPSTREAM_EMPTY' });
+      throw parseFailure(status, html.length);
+    }
+    return { items, page: current, hasNext: hasNextPage(doc, path, current) };
   },
 
   async detail(id, preview) {
     const key = String(id || '').trim();
     if (isDmId(key)) {
-      const doc = await fetchDocument(this, `${SITE}/dm/play/id-${dmNumber(key)}`);
+      const { doc } = await fetchDocument(this, `${SITE}/dm/play/id-${dmNumber(key)}`);
       const title = Park.html.text(doc.querySelector('h1.title')) || (preview && preview.id === key ? preview.title : '');
       const desc = dmDescription(doc);
       const tags = [...doc.querySelectorAll('a[href^="/dm/tag/"]')]
@@ -306,7 +424,7 @@ Park.register({
     if (!/^\d+$/.test(key)) {
       throw Park.error('NOT_FOUND', '内容不存在');
     }
-    const doc = await fetchDocument(this, `${SITE}/t/${key}`);
+    const { doc } = await fetchDocument(this, `${SITE}/t/${key}`);
     const video = doc.querySelector(`video[data-id="${key}"]`) || doc.querySelector('video.my-videos');
     const titleAttr = readMeta(doc, 'og:title');
     const title = (titleAttr || Park.html.text(doc.querySelector('h1, a.title'))).trim();
@@ -340,7 +458,7 @@ Park.register({
     if (!isDmId(key) && !/^\d+$/.test(key)) {
       throw Park.error('NOT_FOUND', '内容不存在');
     }
-    const doc = await fetchDocument(this, url);
+    const { doc } = await fetchDocument(this, url);
     const video = isDmId(key)
       ? doc.querySelector('video.my-videos')
       : doc.querySelector(`video[data-id="${key}"]`) || doc.querySelector('video.my-videos');
@@ -384,6 +502,7 @@ Park.register({
       '站点返回 HTTP {status}': '站點回傳 HTTP {status}',
       '站点结构解析失败': '站點結構解析失敗',
       '该作品没有可播放的视频': '該作品沒有可播放的影片',
+      '站点结构解析失败（HTTP {status}，{len} 字节）': '站點結構解析失敗（HTTP {status}，{len} 位元組）',
     },
     'ja': {
       '热门': '人気',
@@ -402,6 +521,7 @@ Park.register({
       '站点返回 HTTP {status}': 'サイトが HTTP {status} を返しました',
       '站点结构解析失败': 'サイト構造の解析に失敗しました',
       '该作品没有可播放的视频': 'この作品には再生できる動画がありません',
+      '站点结构解析失败（HTTP {status}，{len} 字节）': 'サイト構造の解析に失敗しました（HTTP {status}、{len} バイト）',
     },
     'ko': {
       '热门': '인기',
@@ -420,6 +540,7 @@ Park.register({
       '站点返回 HTTP {status}': '사이트가 HTTP {status} 를 반환했습니다',
       '站点结构解析失败': '사이트 구조를 해석하지 못했습니다',
       '该作品没有可播放的视频': '이 작품에는 재생할 수 있는 영상이 없습니다',
+      '站点结构解析失败（HTTP {status}，{len} 字节）': '사이트 구조를 해석하지 못했습니다 (HTTP {status}, {len} 바이트)',
     },
     'en': {
       '热门': 'Popular',
@@ -438,6 +559,7 @@ Park.register({
       '站点返回 HTTP {status}': 'The site returned HTTP {status}',
       '站点结构解析失败': 'Failed to parse the site structure',
       '该作品没有可播放的视频': 'This work has no playable video',
+      '站点结构解析失败（HTTP {status}，{len} 字节）': 'Failed to parse the site structure (HTTP {status}, {len} bytes)',
     },
     'es': {
       '热门': 'Popular',
@@ -456,6 +578,7 @@ Park.register({
       '站点返回 HTTP {status}': 'El sitio devolvió HTTP {status}',
       '站点结构解析失败': 'No se pudo analizar la estructura del sitio',
       '该作品没有可播放的视频': 'Esta obra no tiene vídeo reproducible',
+      '站点结构解析失败（HTTP {status}，{len} 字节）': 'No se pudo analizar la estructura del sitio (HTTP {status}, {len} bytes)',
     },
     'ru': {
       '热门': 'Популярное',
@@ -474,6 +597,7 @@ Park.register({
       '站点返回 HTTP {status}': 'Сайт вернул HTTP {status}',
       '站点结构解析失败': 'Не удалось разобрать структуру сайта',
       '该作品没有可播放的视频': 'Для этой работы нет доступного видео',
+      '站点结构解析失败（HTTP {status}，{len} 字节）': 'Не удалось разобрать структуру сайта (HTTP {status}, {len} байт)',
     },
     'ar': {
       '热门': 'الأكثر شعبية',
@@ -492,6 +616,7 @@ Park.register({
       '站点返回 HTTP {status}': 'أعاد الموقع HTTP {status}',
       '站点结构解析失败': 'تعذّر تحليل بنية الموقع',
       '该作品没有可播放的视频': 'لا يوجد فيديو قابل للتشغيل لهذا العمل',
+      '站点结构解析失败（HTTP {status}，{len} 字节）': 'تعذّر تحليل بنية الموقع (HTTP {status}، {len} بايت)',
     },
   },
 });
