@@ -287,25 +287,11 @@ function dmDescription(doc) {
   return '';
 }
 
-function hlsEntry(media) {
-  // 站点给的是主清单（含 #EXT-X-MEDIA 音轨分组），必须原样交给应用展开，
-  // 自己拆到 pl/avc1/... 的子清单会丢掉音轨且可能让播放器取流失败。
-  return [
-    {
-      url: media,
-      quality: 1080,
-      label: '原画',
-      format: 'hls',
-      preferred: true,
-      headers: { Referer: `${SITE}/` },
-    },
-  ];
-}
 
 Park.register({
   key: 'badnews',
   name: 'Bad.news',
-  version: '0.1.4',
+  version: '0.1.5',
   minAppVersion: '0.13.6',
   type: 'video',
   category: 'adult',
@@ -435,7 +421,12 @@ Park.register({
     }
     const type = String(video.getAttribute('data-type') || '');
     const isHls = /m3u8/i.test(type) || /\.m3u8(\?|$)/i.test(media);
-    if (isHls) return hlsEntry(media);
+    if (isHls) {
+      // twimg 的 HLS 在原生流式会话里取不到（同一网络下 mp4 与 H 动漫正常），
+      // 抛 UNSUPPORTED 让应用回退到 webVideo，用原站播放器在应用内网页播放。
+      this.log({ code: 'UNSUPPORTED', host: 'video.twimg.com', reason: 'HLS_NATIVE_FAILED' });
+      throw Park.error('UNSUPPORTED', '该视频使用 HLS 流，改用原站网页播放');
+    }
     return [
       {
         url: media,
@@ -445,6 +436,25 @@ Park.register({
         headers: { Referer: `${SITE}/` },
       },
     ];
+  },
+
+  async webVideo(id) {
+    const key = String(id || '').trim();
+    if (isDmId(key)) {
+      return {
+        url: `${SITE}/dm/play/id-${dmNumber(key)}`,
+        navigationDomains: ['bad.news'],
+        frameDomains: ['v.hersav.me'],
+      };
+    }
+    if (!/^\d+$/.test(key)) {
+      throw Park.error('NOT_FOUND', '内容不存在');
+    }
+    return {
+      url: `${SITE}/t/${key}`,
+      navigationDomains: ['bad.news'],
+      frameDomains: ['video.twimg.com', 'pbs.twimg.com'],
+    };
   },
 
   i18n: {
@@ -465,6 +475,7 @@ Park.register({
       '站点返回 HTTP {status}': '站點回傳 HTTP {status}',
       '站点结构解析失败': '站點結構解析失敗',
       '该作品没有可播放的视频': '該作品沒有可播放的影片',
+      '该视频使用 HLS 流，改用原站网页播放': '該影片使用 HLS 串流，改用原站網頁播放',
       '站点结构解析失败（HTTP {status}，{len} 字节）': '站點結構解析失敗（HTTP {status}，{len} 位元組）',
     },
     'ja': {
@@ -484,6 +495,7 @@ Park.register({
       '站点返回 HTTP {status}': 'サイトが HTTP {status} を返しました',
       '站点结构解析失败': 'サイト構造の解析に失敗しました',
       '该作品没有可播放的视频': 'この作品には再生できる動画がありません',
+      '该视频使用 HLS 流，改用原站网页播放': 'この動画は HLS 配信のため、元サイトのページで再生します',
       '站点结构解析失败（HTTP {status}，{len} 字节）': 'サイト構造の解析に失敗しました（HTTP {status}、{len} バイト）',
     },
     'ko': {
@@ -503,6 +515,7 @@ Park.register({
       '站点返回 HTTP {status}': '사이트가 HTTP {status} 를 반환했습니다',
       '站点结构解析失败': '사이트 구조를 해석하지 못했습니다',
       '该作品没有可播放的视频': '이 작품에는 재생할 수 있는 영상이 없습니다',
+      '该视频使用 HLS 流，改用原站网页播放': '이 영상은 HLS 스트림이라 원본 사이트 페이지에서 재생합니다',
       '站点结构解析失败（HTTP {status}，{len} 字节）': '사이트 구조를 해석하지 못했습니다 (HTTP {status}, {len} 바이트)',
     },
     'en': {
@@ -522,6 +535,7 @@ Park.register({
       '站点返回 HTTP {status}': 'The site returned HTTP {status}',
       '站点结构解析失败': 'Failed to parse the site structure',
       '该作品没有可播放的视频': 'This work has no playable video',
+      '该视频使用 HLS 流，改用原站网页播放': 'This video uses an HLS stream, so it plays on the original site page',
       '站点结构解析失败（HTTP {status}，{len} 字节）': 'Failed to parse the site structure (HTTP {status}, {len} bytes)',
     },
     'es': {
@@ -541,6 +555,7 @@ Park.register({
       '站点返回 HTTP {status}': 'El sitio devolvió HTTP {status}',
       '站点结构解析失败': 'No se pudo analizar la estructura del sitio',
       '该作品没有可播放的视频': 'Esta obra no tiene vídeo reproducible',
+      '该视频使用 HLS 流，改用原站网页播放': 'Este vídeo usa un flujo HLS y se reproduce en la página del sitio original',
       '站点结构解析失败（HTTP {status}，{len} 字节）': 'No se pudo analizar la estructura del sitio (HTTP {status}, {len} bytes)',
     },
     'ru': {
@@ -560,6 +575,7 @@ Park.register({
       '站点返回 HTTP {status}': 'Сайт вернул HTTP {status}',
       '站点结构解析失败': 'Не удалось разобрать структуру сайта',
       '该作品没有可播放的视频': 'Для этой работы нет доступного видео',
+      '该视频使用 HLS 流，改用原站网页播放': 'Видео использует HLS-поток и воспроизводится на странице исходного сайта',
       '站点结构解析失败（HTTP {status}，{len} 字节）': 'Не удалось разобрать структуру сайта (HTTP {status}, {len} байт)',
     },
     'ar': {
@@ -579,6 +595,7 @@ Park.register({
       '站点返回 HTTP {status}': 'أعاد الموقع HTTP {status}',
       '站点结构解析失败': 'تعذّر تحليل بنية الموقع',
       '该作品没有可播放的视频': 'لا يوجد فيديو قابل للتشغيل لهذا العمل',
+      '该视频使用 HLS 流，改用原站网页播放': 'هذا الفيديو يستخدم بث HLS ويُشغَّل في صفحة الموقع الأصلي',
       '站点结构解析失败（HTTP {status}，{len} 字节）': 'تعذّر تحليل بنية الموقع (HTTP {status}، {len} بايت)',
     },
   },
