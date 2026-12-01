@@ -339,7 +339,7 @@ async function collectHlsVariants(source, media) {
 Park.register({
   key: 'badnews',
   name: 'Bad.news',
-  version: '0.1.2',
+  version: '0.1.3',
   minAppVersion: '0.13.6',
   type: 'video',
   category: 'adult',
@@ -350,7 +350,7 @@ Park.register({
   linkPatterns: ['https?://(?:www\\.)?bad\\.news/t/(\\d+)'],
   idPattern: '^(?:dm)?\\d+$',
   network: { mode: 'auto', vpnHint: true },
-  media: { mode: 'native', origin: 'https://bad.news' },
+  media: { mode: 'native', scope: 'session', origin: 'https://bad.news' },
   browseLayout: 'grid',
   searchHint: '搜索视频标题、标签或作者',
   defaultFeed: 'hot',
